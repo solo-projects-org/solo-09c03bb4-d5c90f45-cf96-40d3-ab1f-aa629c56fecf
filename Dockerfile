@@ -18,4 +18,7 @@ RUN mkdir -p /data && useradd --create-home --uid 10001 app \
 USER app
 EXPOSE 8000
 
+# One worker with several threads is intentional: per-tab comparison
+# cancellation is coordinated through an in-process registry, so all request
+# threads for a deployment must share the same process.
 CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "8", "--timeout", "60", "wsgi:app"]

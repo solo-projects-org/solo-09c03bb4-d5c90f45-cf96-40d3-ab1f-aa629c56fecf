@@ -7,7 +7,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from .bounds import compare_streets
+from .bounds import BoundsCancelled, compare_streets
+from .cancellations import ComparisonRegistry, ComparisonSuperseded
 from .database import (
     bump_revision,
     connect,
@@ -23,6 +24,10 @@ from .importer import (
     parse_household_csv,
     validate_import,
 )
+
+# One registry per application process.  Gunicorn runs a single worker with
+# multiple threads, so every request thread shares these per-tab sequences.
+comparison_registry = ComparisonRegistry()
 
 
 class BatchRejected(Exception):
@@ -246,8 +251,14 @@ def submit_callbacks(db_path: Path | str | None, payload: Any) -> Dict[str, Any]
 
 
 def compare(
-    db_path: Path | str | None, street_1: str, street_2: str
+    db_path: Path | str | None,
+    street_1: str,
+    street_2: str,
+    tab_id: Optional[str] = None,
+    seq: Optional[int] = None,
 ) -> Dict[str, Any]:
+    # Read this request's own effective snapshot first; a long comparison
+    # never holds a DB transaction and concurrent callbacks still commit.
     snapshot = take_snapshot(db_path)
     total = snapshot["district_total"]
     if total is None:
@@ -257,16 +268,37 @@ def compare(
             status_code=400,
         )
 
-    # Snapshot is fully detached here; no DB transaction is held during this
-    # CPU calculation, so legal callback batches can commit concurrently.
-    result = compare_streets(
-        snapshot["streets"],
-        int(total),
-        street_1.strip(),
-        street_2.strip(),
-        revision=snapshot["revision"],
-    )
-    return result.to_dict()
+    cancel_event = None
+    registered = False
+    if tab_id is not None and seq is not None:
+        # If a newer submission for the same tab is already registered, this
+        # request is the late one: skip bounds calculation completely.
+        cancel_event = comparison_registry.register(tab_id, seq)
+        registered = True
+
+    try:
+        # Snapshot is fully detached here; no DB transaction is held during
+        # this CPU calculation, so legal callback batches can commit
+        # concurrently.  A newer same-tab submission sets cancel_event, which
+        # aborts the denominator search before any partial bounds exist.
+        try:
+            result = compare_streets(
+                snapshot["streets"],
+                int(total),
+                street_1.strip(),
+                street_2.strip(),
+                revision=snapshot["revision"],
+                cancel_event=cancel_event,
+            )
+        except BoundsCancelled as exc:
+            latest = comparison_registry.latest_seq(tab_id) if tab_id else None
+            raise ComparisonSuperseded(
+                tab_id or "", seq or 0, latest, late=False
+            ) from exc
+        return result.to_dict()
+    finally:
+        if registered and tab_id is not None and seq is not None:
+            comparison_registry.complete(tab_id, seq)
 
 
 def sample_csv_path() -> Path:

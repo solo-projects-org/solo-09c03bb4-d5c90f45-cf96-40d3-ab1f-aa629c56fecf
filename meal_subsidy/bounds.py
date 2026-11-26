@@ -11,7 +11,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
+from threading import Event
 from typing import Dict, Iterable, Mapping, Optional, Tuple
+
+
+class BoundsCancelled(Exception):
+    """Raised at a cancellation checkpoint during the denominator search.
+
+    The search aborts before any ``ComparisonResult`` is produced, so callers
+    can never observe partially explored bounds.
+    """
 
 
 @dataclass(frozen=True)
@@ -280,6 +289,7 @@ def compare_streets(
     street_1: str,
     street_2: str,
     revision: Optional[int] = None,
+    cancel_event: Optional[Event] = None,
 ) -> ComparisonResult:
     """Exact minimum/maximum of rate(street1)-rate(street2).
 
@@ -288,6 +298,11 @@ def compare_streets(
     denominator interval of street 2 is solved in O(1); thus the running time
     is linear in the number of possible denominator values, not exponential in
     blank households.
+
+    When ``cancel_event`` is supplied and becomes set, the denominator search
+    raises ``BoundsCancelled`` at its next per-denominator checkpoint.  The
+    early-return branches (missing street, infeasible total, same-street case)
+    do not perform a denominator search and ignore the event.
     """
 
     if street_1 not in streets or street_2 not in streets:
@@ -386,6 +401,14 @@ def compare_streets(
     best_max_witness: Optional[BoundWitness] = None
 
     for e1 in range(e1_low, e1_high + 1):
+        # Cooperative cancellation: stop the remaining denominator search
+        # before exploring this denominator.  No partial result exists yet,
+        # so nothing with incomplete bounds can escape this function.
+        if cancel_event is not None and cancel_event.is_set():
+            raise BoundsCancelled(
+                f"denominator search cancelled at e1={e1} "
+                f"({street_1!r} vs {street_2!r})"
+            )
         e2_low = max(s2.p, 1, pair_low - e1)
         e2_high = min(s2.u, pair_high - e1)
         if e2_low > e2_high:

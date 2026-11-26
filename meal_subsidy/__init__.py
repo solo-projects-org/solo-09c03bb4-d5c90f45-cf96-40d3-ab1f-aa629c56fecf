@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from flask import (
     Flask,
@@ -16,6 +16,7 @@ from flask import (
 )
 
 from .database import database_path, dataset_status, init_db, list_households
+from .cancellations import ComparisonSuperseded
 from .services import BatchRejected, compare, import_csv, import_sample, submit_callbacks
 
 
@@ -392,6 +393,63 @@ def create_app(config: Dict[str, Any] | None = None) -> Flask:
             first("street2", "street_2", "second_street", "street_b", "b"),
         )
 
+    def compare_tab_identity() -> Tuple[Optional[str], Optional[int]]:
+        """Extract the per-browser-tab identity for cancellation support.
+
+        Returns ``(tab_id, seq)``; both are ``None`` for legacy callers that
+        do not participate in cancellation, so the JSON API stays backwards
+        compatible.  A malformed sequence number is reported as 400.
+        """
+
+        data: Dict[str, Any] = {}
+        if request.is_json:
+            data = request.get_json(silent=True) or {}
+        source = {**request.args, **request.form, **data}
+
+        tab_raw = source.get("tab_id") or source.get("tabId") or source.get("tab")
+        seq_raw = source.get("seq") or source.get("sequence") or source.get("request_seq")
+        tab_id = str(tab_raw).strip() if tab_raw is not None and str(tab_raw).strip() else None
+
+        if seq_raw is None or str(seq_raw).strip() == "":
+            return tab_id, None
+        try:
+            seq = int(str(seq_raw).strip())
+        except (TypeError, ValueError):
+            raise BatchRejected(
+                "比较请求的序号 seq 必须是整数。",
+                [f"收到的 seq={seq_raw!r} 无法解析为整数。"],
+                status_code=400,
+            )
+        if seq < 1:
+            raise BatchRejected(
+                "比较请求的序号 seq 必须从 1 开始递增。",
+                [f"收到的 seq={seq} 不是正整数。"],
+                status_code=400,
+            )
+        if tab_id is None:
+            # A sequence without a tab cannot be scoped; ignore it rather than
+            # sharing one global cancellation domain across all clients.
+            return None, None
+        return tab_id, seq
+
+    def is_fragment_request() -> bool:
+        # The compare page's own fetch() asks for an HTML fragment to swap in.
+        return request.headers.get("X-Compare-Fragment", "").strip() == "1"
+
+    def render_compare_fragment(
+        result: Any = None,
+        comparison_error: Any = None,
+        status_code: int = 200,
+    ) -> Any:
+        return (
+            render_template(
+                "_compare_result.html",
+                result=result,
+                comparison_error=comparison_error,
+            ),
+            status_code,
+        )
+
     @app.route("/compare", methods=["GET", "POST"])
     @app.route("/bounds", methods=["GET", "POST"])
     @app.route("/api/compare", methods=["GET", "POST"])
@@ -401,12 +459,46 @@ def create_app(config: Dict[str, Any] | None = None) -> Flask:
     def compare_route() -> Any:
         status = dataset_status(db_path)
         street1, street2 = compare_args()
+        fragment = is_fragment_request() and not wants_json()
         result = None
         comparison_error = None
+        superseded: Optional[ComparisonSuperseded] = None
 
         if street1 and street2:
+            tab_id = None
+            seq = None
             try:
-                result = compare(db_path, street1, street2)
+                tab_id, seq = compare_tab_identity()
+            except BatchRejected as exc:
+                payload = {
+                    "error": exc.message,
+                    "message": exc.message,
+                    "errors": exc.errors,
+                    "details": exc.errors,
+                }
+                if wants_json():
+                    return jsonify({"ok": False, **payload}), exc.status_code
+                return render_compare_fragment(
+                    comparison_error=payload, status_code=exc.status_code
+                )
+
+            try:
+                result = compare(db_path, street1, street2, tab_id=tab_id, seq=seq)
+            except ComparisonSuperseded as exc:
+                # The request was either skipped as a late arrival or aborted
+                # mid-search; no partial bounds are ever returned.
+                superseded = exc
+                comparison_error = {
+                    "error": exc.message,
+                    "message": exc.message,
+                    "errors": [exc.message],
+                    "details": [exc.message],
+                    "superseded": True,
+                    "late": exc.late,
+                    "tab_id": exc.tab_id,
+                    "seq": exc.seq,
+                    "latest_seq": exc.latest_seq,
+                }
             except BatchRejected as exc:
                 comparison_error = {
                     "error": exc.message,
@@ -416,8 +508,29 @@ def create_app(config: Dict[str, Any] | None = None) -> Flask:
                 }
                 if wants_json():
                     return jsonify({"ok": False, **comparison_error}), exc.status_code
+                if fragment:
+                    return render_compare_fragment(
+                        comparison_error=comparison_error, status_code=exc.status_code
+                    )
 
         if wants_json() and (street1 and street2):
+            if superseded is not None:
+                return (
+                    jsonify(
+                        {
+                            "ok": False,
+                            "superseded": True,
+                            "late": superseded.late,
+                            "tab_id": superseded.tab_id,
+                            "seq": superseded.seq,
+                            "latest_seq": superseded.latest_seq,
+                            "error": superseded.message,
+                            "message": superseded.message,
+                            "errors": [superseded.message],
+                        }
+                    ),
+                    409,
+                )
             if comparison_error:
                 return jsonify({"ok": False, **comparison_error}), 400
             assert result is not None
@@ -446,6 +559,24 @@ def create_app(config: Dict[str, Any] | None = None) -> Flask:
                     }
                 ),
                 400,
+            )
+
+        if fragment:
+            if superseded is not None:
+                return render_compare_fragment(
+                    comparison_error=comparison_error, status_code=409
+                )
+            if street1 and street2:
+                return render_compare_fragment(
+                    result=result, comparison_error=comparison_error
+                )
+            return render_compare_fragment(
+                comparison_error={
+                    "error": "请选择两条街道。",
+                    "message": "请选择两条街道。",
+                    "errors": ["请选择第一条街道和第二条街道后再提交。"],
+                },
+                status_code=400,
             )
 
         return render_template(

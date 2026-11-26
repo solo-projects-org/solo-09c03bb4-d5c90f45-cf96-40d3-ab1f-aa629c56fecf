@@ -35,76 +35,104 @@
     </div>
   </form>
 
-  {% if comparison_error %}
-    <div class="alert error" data-testid="compare-error">
-      <strong>{{ comparison_error.message }}</strong>
-      <ul>{% for item in comparison_error.errors %}<li>{{ item }}</li>{% endfor %}</ul>
-    </div>
-  {% endif %}
-
-  {% if result %}
-    <div class="result-meta muted">
-      本次比较使用同一份生效快照：<strong data-testid="compare-revision">r{{ result.revision }}</strong>；
-      全区核定数 {{ result.district_total }}。
-    </div>
-
-    {% if result.zero_denominator_possible %}
-      <div class="alert warning" id="zero-warning" data-testid="zero-warning">
-        <strong>分母可能为零：</strong>
-        {% if result.zero_denominator_streets %}
-          {{ result.zero_denominator_streets|join('、') }} 存在合资格户数为 0 的补全。
-        {% else %}
-          所选街道存在分母为 0 的补全。
-        {% endif %}
-        下面的差值界只使用两条街道分母均为正的补全。
-      </div>
-    {% endif %}
-
-    {% if not result.positive_pair_exists %}
-      <div class="alert error" id="no-positive-completion" data-testid="no-positive-completion">
-        <strong>没有两条街道分母均为正的补全，因此不报差值。</strong>
-        {% if result.reason %}<p>{{ result.reason }}</p>{% endif %}
-      </div>
-    {% else %}
-      <div class="grid two bounds">
-        <div class="bound min">
-          <h2>可达到的最小值</h2>
-          <div class="big" id="min-value" data-testid="min-value">{{ result.min.percent }}</div>
-          <div class="fraction">精确值 {{ result.min.text }}（{{ '%.6f'|format(result.min.decimal) }}）</div>
-        </div>
-        <div class="bound max">
-          <h2>可达到的最大值</h2>
-          <div class="big" id="max-value" data-testid="max-value">{{ result.max.percent }}</div>
-          <div class="fraction">精确值 {{ result.max.text }}（{{ '%.6f'|format(result.max.decimal) }}）</div>
-        </div>
-      </div>
-
-      <div class="table-wrap">
-        <table data-testid="witness-table">
-          <thead>
-            <tr><th>界</th><th>{{ result.street_1 }} 领取/合资格</th><th>{{ result.street_2 }} 领取/合资格</th><th>其他街道合资格</th></tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td>最小值补全口径</td>
-              <td data-testid="min-witness-1">{{ result.min_witness.recipients_1 }} / {{ result.min_witness.eligible_1 }}</td>
-              <td data-testid="min-witness-2">{{ result.min_witness.recipients_2 }} / {{ result.min_witness.eligible_2 }}</td>
-              <td>{{ result.min_witness.eligible_other }}</td>
-            </tr>
-            <tr>
-              <td>最大值补全口径</td>
-              <td data-testid="max-witness-1">{{ result.max_witness.recipients_1 }} / {{ result.max_witness.eligible_1 }}</td>
-              <td data-testid="max-witness-2">{{ result.max_witness.recipients_2 }} / {{ result.max_witness.eligible_2 }}</td>
-              <td>{{ result.max_witness.eligible_other }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p class="muted">
-        上表是达到边界的聚合计数口径；每一类漏答户都可按类别内任意安排实现，因此无需也不会逐户枚举组合。
-      </p>
-    {% endif %}
-  {% endif %}
+  <div id="compare-result" data-testid="compare-result">
+    {% include "_compare_result.html" %}
+  </div>
   {% endif %}
 </section>
+
+<script>
+(function () {
+  "use strict";
+  var form = document.getElementById("compare-form");
+  if (!form) { return; }
+  var resultBox = document.getElementById("compare-result");
+  var select1 = document.getElementById("street1");
+  var select2 = document.getElementById("street2");
+
+  // One stable identifier per browser tab.  Different tabs get different
+  // identifiers, so the server never cancels a comparison belonging to
+  // another tab.  sessionStorage is scoped to a single tab.
+  var tabId = null;
+  try {
+    tabId = window.sessionStorage.getItem("compare_tab_id");
+    if (!tabId) {
+      tabId = window.crypto && window.crypto.randomUUID
+        ? window.crypto.randomUUID()
+        : "tab-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+      window.sessionStorage.setItem("compare_tab_id", tabId);
+    }
+  } catch (storageError) {
+    tabId = "tab-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+  }
+
+  // Monotonic per-tab submission number; only the latest submission may
+  // render a result in this tab.
+  var seq = 0;
+  var latestRenderedSeq = 0;
+
+  function setLoading() {
+    resultBox.innerHTML =
+      '<div class="alert" id="compare-loading" data-testid="compare-loading">' +
+      "正在求界，可直接换选街道再次提交；旧结果会被本标签页最后一次提交取代。" +
+      "</div>";
+  }
+
+  function showInlineError(message) {
+    resultBox.innerHTML =
+      '<div class="alert error" data-testid="compare-error"><strong></strong></div>';
+    resultBox.querySelector("strong").textContent = message;
+  }
+
+  form.addEventListener("submit", function (event) {
+    var street1 = select1.value;
+    var street2 = select2.value;
+    if (!street1 || !street2) {
+      // Let native required-field validation handle empty selects.
+      return;
+    }
+    event.preventDefault();
+
+    seq += 1;
+    var thisSeq = seq;
+    latestRenderedSeq = thisSeq;
+
+    var params = new URLSearchParams({
+      street1: street1,
+      street2: street2,
+      tab_id: tabId,
+      seq: String(thisSeq)
+    });
+
+    // Keep the address bar shareable and in sync without a page reload.
+    var url = form.getAttribute("action") + "?" + params.toString();
+    try {
+      window.history.replaceState(null, "", url);
+    } catch (historyError) {
+      // Some restrictive contexts disallow replaceState; rendering still works.
+    }
+
+    setLoading();
+
+    fetch(url, {
+      method: "GET",
+      headers: { "X-Compare-Fragment": "1" },
+      credentials: "same-origin"
+    }).then(function (response) {
+      // A superseded request answers 409 with an explanatory fragment; a
+      // validation failure answers 400.  Only the latest submission renders.
+      return response.text().then(function (html) {
+        if (thisSeq !== latestRenderedSeq) {
+          return; // a newer submission already owns the result area
+        }
+        resultBox.innerHTML = html;
+      });
+    }).catch(function (networkError) {
+      if (thisSeq === latestRenderedSeq) {
+        showInlineError("比较请求失败：" + networkError.message);
+      }
+    });
+  });
+})();
+</script>
 {% endblock %}

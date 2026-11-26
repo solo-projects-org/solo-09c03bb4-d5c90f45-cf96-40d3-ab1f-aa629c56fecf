@@ -38,7 +38,7 @@ DATABASE_PATH=/path/to/subsidy.db python wsgi.py
 1. 首页选择逐户 CSV，填写“全区核定合资格户数”，点击“导入并整批校验”。
 2. 没有数据时可点击“一键载入库内样例”。样例为 3 条街道、16 户，核定数 8。
 3. 进入“逐户数据/回访”，文本框已放好演示批次，可直接“整批提交回访”；再次提交会显示新补 0 项、相同答案未增计。
-4. 进入“街道比较”，选择第一条街道（被减数）和第二条街道（减数）。
+4. 进入“街道比较”，选择第一条街道（被减数）和第二条街道（减数）。页面允许**连续换选并连续提交**：每个浏览器标签页持有稳定的 `tab_id` 和单调递增的提交序号 `seq`，结果区只渲染本标签页**最后一次**提交的结果，旧响应即使晚到也会被前端丢弃；无 JavaScript 时表单仍以普通 GET 整页刷新方式工作。
 5. 若所选街道存在合资格分母为 0 的补全，页面会显示警告；边界只使用两个分母均为正的补全。若不存在这样的补全，页面明确提示“不报差值”。
 
 CSV 表头支持：
@@ -64,7 +64,7 @@ H004,人民路街道,,否
 | `GET /households` / `GET /api/households` | 逐户页面/JSON |
 | `POST /callbacks` / `POST /api/callbacks/batch` | 成批回访；支持 JSON、CSV 文本、表单数组 |
 | `POST /api/households/<户号>/callback` | 单户补空的便捷接口 |
-| `GET|POST /compare`、`/api/compare`、`/api/bounds` | 比较街道，参数 `street1`、`street2` |
+| `GET|POST /compare`、`/api/compare`、`/api/bounds` | 比较街道，参数 `street1`、`street2`；可选 `tab_id` + 正整数 `seq` 参与同标签页取消语义 |
 | `GET /api/state` | 当前版本、核定数、户数和相容性状态 |
 
 回访 JSON 示例：
@@ -118,18 +118,33 @@ curl 'http://127.0.0.1:8000/api/compare?street1=人民路街道&street2=建设�
 - 比较开始时在一个只读事务中读取 `revision`、核定数和各街道聚合数，随后立即提交/关闭事务，在数据库连接外计算。因此一次比较不会混用两个版本，计算期间也不阻挡合法回访写入。SQLite 启用 WAL 和 `busy_timeout`。
 - Compose 使用单 Gunicorn worker、多线程，配合 SQLite 写事务串行化并发回填。
 
+## 连续换选与请求取消
+
+比较页面向“换一条街道再算一次”的连续操作，取消语义按**浏览器标签页**隔离：
+
+- 每个标签页在 `sessionStorage` 中保存一个稳定 `tab_id`，每次提交把本标签页的 `seq` 加一；请求以 `tab_id` + `seq` 标识。
+- 服务端进程内的 `ComparisonRegistry` 记住每个 `tab_id` 见过的**最大序号**（不随请求完成而清除，空闲标签页按 TTL 清理）：
+  - 新序号到达时，若同标签页有正在求界的旧请求，旧请求的取消事件被置位；分母搜索在每个可行分母的检查点协作式抛出 `BoundsCancelled`，**不返回任何部分上下界**，HTTP 回答 `409`（JSON 体 `superseded: true, late: false`）。
+  - 先提交却后到的旧请求（序号不大于已见最大序号）在求界开始前就被拒绝，直接跳过计算，回答 `409`（`late: true`）；它不会触发、也无法取消已经在跑或已完成的新比较。
+  - 不同 `tab_id` 的请求序号空间互相独立，**互不取消**，可以并行各自算完。
+- 前端只渲染本标签页最大 `seq` 的响应；乱序到达的旧响应在浏览器侧也会被丢弃。地址栏通过 `history.replaceState` 同步为可分享的比较链接。
+- 不带 `tab_id`/`seq` 的调用（含原有 JSON 客户端、curl 示例）行为与字段完全不变；只带 `seq` 不带 `tab_id` 时序号被忽略，避免退化成全局取消域。
+- 每次比较仍先读取本次请求自己的生效快照，回访照常入库并提升 `revision`；被取消的只是 CPU 求界，数据库读写与回访事务不受影响。
+- 取消注册表是进程内对象，因此部署必须保持 **单 Gunicorn worker + 多线程**（见 `Dockerfile` 注释）；多 worker 横向扩容不在当前单机部署范围内。
+- 网页自身的 `fetch` 带 `X-Compare-Fragment: 1` 头，服务端只返回结果区 HTML 片段（`_compare_result.html`）；同一模板也用于无 JS 的整页渲染，两条路径共用一份展示逻辑。
+
 ## 自测结果
 
-交付前已在 Python 3.11 虚拟环境安装 `Flask 3.1.3`、`gunicorn 27.0.1`，并执行：
+交付前在隔离前缀 `/tmp/msb-root` 安装 `Flask 3.1.3`、`gunicorn 27.0.1`（系统 Python 3.11，经 `PYTHONPATH` 引入），并执行：
 
 ```bash
-PYTHON=/tmp/gsb-venv/bin/python scripts/self_check.sh
+PYTHON=python3 PYTHONPATH=/tmp/msb-root/lib/python3.11/site-packages scripts/self_check.sh
 ```
 
-结果（时间随机器略有差异）：
+结果：
 
 ```text
-Ran 10 tests ...
+Ran 23 tests ...
 
 OK
 ```
@@ -143,10 +158,18 @@ OK
 - 冲突回访和不相容导入整批回滚，原数据版本和户数不变。
 - 批次中一条冲突时，同批另一条合法修改也不部分入库。
 - 15 轮双线程并发冲突回填：每轮恰好一个批次提交、另一个因全区核定数冲突退回，库内恰好 1 户新增合资格。
-- 额外 HTTP 实测：Gunicorn 下 `/healthz`、样例和比较接口均正常；6000 户数据上用 16 个线程重叠发起 80 次比较和 80 次合法回访，无 5xx，比较快照出现 r5/r6 但每次响应只带一个一致 revision，最终回填恰好生效 1 项。
+- 取消注册表：新序号置位旧请求事件；后到旧请求在新请求**完成之后**仍被拒绝（最大序号保留）；不同标签页互不取消。
+- 求界取消：事件预置时循环立即抛 `BoundsCancelled`；15 万分母迭代的长搜索在 150ms 定时器处中断，不产生部分结果；未置位事件时结果与原算法逐值一致。
+- HTTP 交错：60 万户（每街 30 万全空）数据集上，旧请求在途求界时同标签页新请求到达——新请求 `200` 且带完整上下界，旧请求 `409 superseded/late=false` 且响应体无任何 `min/max` 字段；另一标签页请求并行 `200` 完成。
+- 旧 JSON 接口（不带 `tab_id`/`seq`）响应字段与状态码保持不变；`seq` 非整数/非正数返回 `400`。
+- 每次比较读取各自快照：两次比较之间提交合法回访，第二次比较的 `revision` 随入库递增。
+- 浏览器端：抽取比较页内联 JS 通过 `node --check`；最小 DOM/fetch 模拟验证三次连续提交序号为 1/2/3 且只渲染第 3 次结果、乱序旧响应被丢弃、空街道不发请求。
+- Gunicorn（`--workers 1 --threads 8`，即 Compose 同一启动命令）实测：样例载入、片段接口、409 取代、多标签页隔离、POST 表单/JSON 体传参、回访入库均通过。
 
 ## 未完成项与限制
 
-- 当前沙箱没有 `docker` / `docker compose` 可执行文件，因此未能在本机实际执行镜像构建和 Compose 启动；已用 PyYAML 解析校验两个 Compose 文件，并用 Gunicorn 直接验证了镜像中的启动对象 `wsgi:app`。
+- 当前沙箱没有 `docker` / `docker compose` 可执行文件（也无 docker socket），因此未能实际执行镜像构建和 `docker compose up`；已用 PyYAML 解析校验两个 Compose 文件（内容一致、端口/健康检查/命名卷完好），并用 Compose 中同一条 Gunicorn 命令直接启动服务完成了全部 HTTP 端到端验证。
+- 沙箱内没有真实浏览器/无头浏览器，网页交互是用 `node --check` 与最小 DOM/fetch 模拟验证的；真实浏览器中的点击换选效果未做人工目视确认。
+- 取消注册表为进程内结构，强依赖单 worker 多线程部署；若日后改为多 worker，需要改为共享存储（如 Redis）实现跨进程的序号/取消协调，当前未实现。
 - 未做登录鉴权、操作审计页面和大表分页；当前面向可信民政内网数据员的单机/单卷部署。
 - 比较请求是同步返回的精确快速计算，没有单独做“进度条/历史比较任务”页面；一致性通过版本化只读快照保证。
